@@ -1,0 +1,24 @@
+[Unit]
+Description=Go Cluster workload agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=go-cluster
+Group=go-cluster
+EnvironmentFile=/etc/go-cluster/agent.env
+# Replace 0.0.0.0 with the host's private IP in production.
+ExecStart=/usr/local/bin/go-cluster agent -listen 10.0.0.11:9101 -host 10.0.0.11
+Restart=always
+RestartSec=2
+KillMode=control-group
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/go-cluster
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,22 @@
+[Unit]
+Description=Go Cluster controller
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=go-cluster
+Group=go-cluster
+EnvironmentFile=/etc/go-cluster/controller.env
+Environment="CLUSTER_REPLICAS=2" "CLUSTER_MIN=1" "CLUSTER_MAX=6" "CLUSTER_NODES="
+ExecStart=/usr/local/bin/go-cluster controller -listen 127.0.0.1:8080 -nodes ${CLUSTER_NODES} -replicas ${CLUSTER_REPLICAS} -min ${CLUSTER_MIN} -max ${CLUSTER_MAX}
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
