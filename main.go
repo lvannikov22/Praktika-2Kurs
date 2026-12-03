@@ -66,8 +66,9 @@ func reply(w http.ResponseWriter, v any) {
 }
 func auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+		header := r.Header.Get("Authorization")
+		got := strings.TrimPrefix(header, "Bearer ")
+		if !strings.HasPrefix(header, "Bearer ") || token == "" || subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
 			http.Error(w, "unauthorized", 401)
 			return
 		}
@@ -156,7 +157,7 @@ func (a *agent) launch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	p := &process{ReplicaFor(cfg.ID, net.JoinHostPort(a.host, strconv.Itoa(port))), cmd}
+	p := &process{ReplicaFor(cfg.ID, net.JoinHostPort("127.0.0.1", strconv.Itoa(port))), cmd}
 	a.items[cfg.ID] = p
 	go func() {
 		err := cmd.Wait()
@@ -200,6 +201,23 @@ func (a *agent) stopAll() {
 			log.Printf("stop replica %s: %v", id, err)
 		}
 	}
+}
+
+func (a *agent) proxy(w http.ResponseWriter, r *http.Request) {
+	parts := strings.SplitN(strings.TrimPrefix(r.URL.Path, "/proxy/"), "/", 2)
+	a.mu.Lock()
+	p := a.items[parts[0]]
+	a.mu.Unlock()
+	if p == nil {
+		http.Error(w, "replica not found", http.StatusNotFound)
+		return
+	}
+	target := &url.URL{Scheme: "http", Host: p.replica.Address}
+	r.URL.Path = "/"
+	if len(parts) == 2 {
+		r.URL.Path += parts[1]
+	}
+	httputil.NewSingleHostReverseProxy(target).ServeHTTP(w, r)
 }
 
 type controller struct {
@@ -270,10 +288,16 @@ func (c *controller) addNode(w http.ResponseWriter, r *http.Request) {
 }
 func (c *controller) proxy(w http.ResponseWriter, r *http.Request) {
 	c.mu.RLock()
-	var replicas []Replica
+	type targetReplica struct {
+		node    string
+		replica Replica
+	}
+	var replicas []targetReplica
 	for _, n := range c.nodes {
 		if n.State == "online" {
-			replicas = append(replicas, n.Replicas...)
+			for _, replica := range n.Replicas {
+				replicas = append(replicas, targetReplica{node: n.URL, replica: replica})
+			}
 		}
 	}
 	c.mu.RUnlock()
@@ -281,10 +305,18 @@ func (c *controller) proxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no replicas available", 503)
 		return
 	}
-	target, _ := url.Parse("http://" + replicas[(c.rr.Add(1)-1)%uint64(len(replicas))].Address)
+	selected := replicas[(c.rr.Add(1)-1)%uint64(len(replicas))]
+	target, _ := url.Parse(selected.node)
 	c.active.Add(1)
 	defer c.active.Add(-1)
-	httputil.NewSingleHostReverseProxy(target).ServeHTTP(w, r)
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	director := proxy.Director
+	proxy.Director = func(req *http.Request) {
+		director(req)
+		req.URL.Path = "/proxy/" + selected.replica.ID + req.URL.Path
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	proxy.ServeHTTP(w, r)
 }
 func (c *controller) reconcile() {
 	c.mu.RLock()
@@ -376,7 +408,7 @@ func main() {
 	listen := fs.String("listen", "127.0.0.1:8080", "HTTP listen address")
 	host := fs.String("host", "127.0.0.1", "agent address advertised to controller")
 	nodes := fs.String("nodes", "", "comma-separated agent URLs")
-	bind := fs.String("workload-bind", "0.0.0.0", "workload bind interface on agents")
+	bind := fs.String("workload-bind", "127.0.0.1", "workload bind interface on agents")
 	desired := fs.Int("replicas", 2, "initial desired replicas")
 	min := fs.Int("min", 1, "minimum replicas")
 	max := fs.Int("max", 10, "maximum replicas")
@@ -385,16 +417,16 @@ func main() {
 	id := fs.String("id", "", "replica ID")
 	fs.Parse(os.Args[2:])
 	token = os.Getenv("CLUSTER_TOKEN")
-	if mode != "workload" && len(token) < 16 {
+	if len(token) < 16 {
 		log.Fatal("CLUSTER_TOKEN must contain at least 16 characters")
 	}
 	mux := http.NewServeMux()
 	switch mode {
 	case "workload":
-		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		mux.HandleFunc("/", auth(func(w http.ResponseWriter, r *http.Request) {
 			time.Sleep(time.Duration(*delay) * time.Millisecond)
 			reply(w, map[string]any{"replica_id": *id, "message": "workload completed"})
-		})
+		}))
 	case "agent":
 		exe, err := os.Executable()
 		if err != nil {
@@ -409,6 +441,7 @@ func main() {
 			}
 		}))
 		mux.HandleFunc("/replicas/", auth(a.remove))
+		mux.HandleFunc("/proxy/", auth(a.proxy))
 		go func() {
 			sig := make(chan os.Signal, 1)
 			signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
